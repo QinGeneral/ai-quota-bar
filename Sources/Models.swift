@@ -1,5 +1,90 @@
 import Foundation
 
+enum Provider: String, CaseIterable, Hashable {
+    case cursor
+    case grokBot = "grok_bot"
+    case codex
+    case kimi
+    case qoder
+    case antigravity
+
+    var displayName: String {
+        switch self {
+        case .cursor: return "Cursor"
+        case .grokBot: return "Grok Bot"
+        case .codex: return "Codex"
+        case .kimi: return "Kimi"
+        case .qoder: return "Qoder"
+        case .antigravity: return "Antigravity"
+        }
+    }
+
+    init?(displayName: String) {
+        guard let match = Self.allCases.first(where: { $0.displayName == displayName }) else {
+            return nil
+        }
+        self = match
+    }
+}
+
+struct ProviderVisibility: Equatable {
+    static let defaultsKey = "hiddenProviders"
+
+    private(set) var hidden: Set<Provider>
+
+    init(hidden: Set<Provider> = []) {
+        self.hidden = hidden
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> ProviderVisibility {
+        let raw = defaults.stringArray(forKey: defaultsKey) ?? []
+        return ProviderVisibility(hidden: Set(raw.compactMap(Provider.init(rawValue:))))
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        let raw = Provider.allCases.filter { hidden.contains($0) }.map(\.rawValue)
+        defaults.set(raw, forKey: Self.defaultsKey)
+    }
+
+    func isVisible(_ provider: Provider) -> Bool {
+        !hidden.contains(provider)
+    }
+
+    var visibleProviders: [Provider] {
+        Provider.allCases.filter { !hidden.contains($0) }
+    }
+
+    var hasHidden: Bool {
+        !hidden.isEmpty
+    }
+
+    mutating func setVisible(_ provider: Provider, _ visible: Bool) {
+        if visible {
+            hidden.remove(provider)
+        } else {
+            hidden.insert(provider)
+        }
+    }
+
+    @discardableResult
+    mutating func toggle(_ provider: Provider) -> Bool {
+        let nowVisible = !isVisible(provider)
+        setVisible(provider, nowVisible)
+        return nowVisible
+    }
+
+    mutating func showAll() {
+        hidden.removeAll()
+    }
+
+    func filter(_ readings: [ProviderReading]) -> [ProviderReading] {
+        readings.filter { reading in
+            guard let provider = Provider(displayName: reading.name) else { return true }
+            return isVisible(provider)
+        }
+    }
+}
+
 struct Meter: Equatable {
     var label: String
     /// 剩余比例，0...100。
@@ -414,10 +499,288 @@ enum UsageParsers {
         }
     }
 
+    static func qoder(_ json: [String: Any], plan: [String: Any]? = nil) -> ProviderReading {
+        let mode = JSONValue.string(json["displayMode"])
+        let payload = JSONValue.object(json["qoderUsage"])
+            ?? (JSONValue.object(json["userQuota"]) != nil || JSONValue.number(json["totalUsagePercentage"]) != nil ? json : nil)
+        guard let payload else {
+            if mode == "enterprise" {
+                return .failed("Qoder", "当前是企业共享额度，没有个人余量")
+            }
+            return .failed("Qoder", "用量接口没有返回可用的额度")
+        }
+
+        let reset = qoderTimestamp(payload["refreshAt"]) ?? qoderTimestamp(payload["expiresAt"])
+        var meters: [Meter] = []
+        if let quota = JSONValue.object(payload["userQuota"]) {
+            meters.append(qoderBucket("额度", quota, reset: reset, emptyFootnote: "没有包含额度"))
+        }
+        if let addOn = JSONValue.object(payload["addOnQuota"]),
+           let total = JSONValue.quantity(addOn["total"]), total > 0 {
+            meters.append(qoderBucket("资源包", addOn, reset: qoderTimestamp(addOn["expiresAt"]), emptyFootnote: nil))
+        }
+        if let items = payload["dedicatedResourcePackages"] as? [Any] {
+            for item in items {
+                guard let pack = JSONValue.object(item), qoderPackageVisible(pack) else { continue }
+                meters.append(qoderBucket(
+                    qoderPackageTitle(pack),
+                    pack,
+                    reset: qoderTimestamp(pack["expiresAt"]),
+                    emptyFootnote: nil))
+            }
+        }
+        if let org = JSONValue.object(payload["orgResourcePackage"]),
+           JSONValue.flag(org["available"]) != false,
+           let cap = JSONValue.quantity(org["cap"]) ?? JSONValue.quantity(org["total"]), cap > 0 {
+            meters.append(qoderBucket("组织", org, reset: reset, emptyFootnote: nil))
+        }
+        guard !meters.isEmpty else {
+            return .failed("Qoder", "用量接口没有返回可用的额度")
+        }
+        var notes: [String] = []
+        if JSONValue.flag(payload["isPlanQuotaProrated"]) == true {
+            notes.append("套餐额度按剩余天数折算")
+        }
+        let planName = UsageFormat.planName(JSONValue.string(plan?["plan_tier_name"]))
+        return ProviderReading(name: "Qoder", plan: planName, meters: meters, notes: notes, error: nil)
+    }
+
+    /// 过期、停用、退款，或总量为 0 的专属包不显示。用尽的仍保留，避免把它当成没有这个包。
+    private static func qoderPackageVisible(_ pack: [String: Any]) -> Bool {
+        if JSONValue.flag(pack["available"]) == false { return false }
+        let status = (JSONValue.string(pack["status"]) ?? "").uppercased()
+        if status.contains("EXPIRED") || status.contains("SUSPENDED") || status.contains("REFUND") {
+            return false
+        }
+        let total = JSONValue.quantity(pack["total"]) ?? JSONValue.quantity(pack["cap"]) ?? 0
+        return total > 0
+    }
+
+    private static func qoderPackageTitle(_ pack: [String: Any]) -> String {
+        if let labels = pack["displayLabels"] as? [Any] {
+            for item in labels {
+                guard let label = JSONValue.object(item),
+                      JSONValue.string(label["dimension"])?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "title" else { continue }
+                let i18n = JSONValue.object(label["valueI18n"])
+                for key in ["zh-CN", "zh-Hans", "zh"] {
+                    if let text = JSONValue.string(i18n?[key])?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                        return text
+                    }
+                }
+                if let text = JSONValue.string(label["value"])?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    return text
+                }
+            }
+        }
+        if let name = JSONValue.string(pack["name"])?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return "专属"
+    }
+
+    /// `percentage` 在 Qoder 界面里会再乘 100，所以不大于 1 时按比例；大于 1 时按百分数。有剩余和总量时以这两个数为准。
+    private static func qoderBucket(_ label: String, _ detail: [String: Any], reset: Date?, emptyFootnote: String?) -> Meter {
+        let total = JSONValue.quantity(detail["total"]) ?? JSONValue.quantity(detail["cap"])
+        let remaining = JSONValue.quantity(detail["remaining"])
+        if let total, total <= 0 {
+            return Meter(label: label, remainingPercent: 0, resetAt: reset, footnote: emptyFootnote ?? "没有包含额度")
+        }
+        let percent: Double
+        if let total, total > 0, let remaining {
+            percent = min(100, max(0, remaining / total * 100))
+        } else if let used = JSONValue.quantity(detail["percentage"]) {
+            let usedPercent = used <= 1 ? used * 100 : used
+            percent = UsageFormat.remaining(usedPercent: usedPercent)
+        } else {
+            percent = 0
+        }
+        var footnote: String?
+        if percent <= 0 {
+            footnote = "已用尽"
+        } else if let total, let remaining {
+            footnote = "剩余 \(UsageFormat.count(remaining)) / \(UsageFormat.count(total))"
+        }
+        return Meter(label: label, remainingPercent: percent, resetAt: reset, footnote: footnote)
+    }
+
+    /// 毫秒或秒。`0` 和 2100 年之后的占位时间不当成重置点。
+    private static func qoderTimestamp(_ value: Any?) -> Date? {
+        guard let raw = JSONValue.quantity(value), raw > 1_000_000_000 else { return nil }
+        let seconds = raw > 10_000_000_000 ? raw / 1000 : raw
+        let date = Date(timeIntervalSince1970: seconds)
+        let year = Calendar(identifier: .gregorian).dateComponents(in: TimeZone(secondsFromGMT: 0)!, from: date).year ?? 0
+        if year < 2000 || year > 2100 { return nil }
+        return date
+    }
+
     private static func percent(in message: String?) -> Double? {
         guard let message else { return nil }
         guard let match = message.range(of: #"(\d+(?:\.\d+)?)%"#, options: .regularExpression) else { return nil }
         return Double(message[match].dropLast())
+    }
+
+    /// 解析 `agy usage --json` 的输出。跳过 `disabled: true` 的窗口，每组内把短周期窗口排在前面。
+    static func antigravity(_ json: [String: Any]) -> ProviderReading {
+        if let status = JSONValue.string(json["status"]), status.uppercased() != "SUCCESS" {
+            let detail = JSONValue.string(json["error"]) ?? JSONValue.string(json["response"]) ?? ""
+            if antigravityLooksUnauthenticated(detail) {
+                return .failed("Antigravity", "Antigravity 未登录，请先运行 agy 登录")
+            }
+            return .failed("Antigravity", detail.isEmpty ? "用量接口返回失败（\(status)）" : detail)
+        }
+        let data = JSONValue.object(JSONValue.object(json["command"])?["data"]) ?? json
+        guard let rawGroups = data["groups"] as? [Any], !rawGroups.isEmpty else {
+            return .failed("Antigravity", "用量接口没有返回可用的额度")
+        }
+        let groups = rawGroups.compactMap(JSONValue.object)
+        let multipleGroups = groups.count > 1
+        var meters: [Meter] = []
+        for group in groups {
+            let groupName = JSONValue.string(group["name"]) ?? ""
+            let groupShort = antigravityGroupShortName(groupName)
+            let rawBuckets = (group["buckets"] as? [Any])?.compactMap(JSONValue.object) ?? []
+            let activeBuckets = rawBuckets.filter { JSONValue.flag($0["disabled"]) != true }
+            let sortedBuckets = activeBuckets.enumerated().sorted { lhs, rhs in
+                let leftRank = antigravityWindowRank(lhs.element)
+                let rightRank = antigravityWindowRank(rhs.element)
+                if leftRank != rightRank { return leftRank < rightRank }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            for bucket in sortedBuckets {
+                guard let fraction = JSONValue.quantity(bucket["remaining_fraction"]) else { continue }
+                let remaining = min(100, max(0, fraction <= 1 ? fraction * 100 : fraction))
+                let label = antigravityBucketLabel(
+                    groupShort: groupShort,
+                    bucket: bucket,
+                    includeGroup: multipleGroups)
+                meters.append(Meter(
+                    label: label,
+                    remainingPercent: remaining,
+                    resetAt: JSONValue.date(bucket["reset_time"]),
+                    footnote: remaining <= 0 ? "已用尽" : nil))
+            }
+        }
+        guard !meters.isEmpty else {
+            return .failed("Antigravity", "用量接口没有返回可用的额度")
+        }
+        return ProviderReading(name: "Antigravity", plan: nil, meters: meters, notes: [], error: nil)
+    }
+
+    private static func antigravityLooksUnauthenticated(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("unauthenticated")
+            || lower.contains("not logged in")
+            || lower.contains("sign in")
+            || lower.contains("login")
+            || lower.contains("auth")
+    }
+
+    private static func antigravityGroupShortName(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("claude") && lower.contains("gpt") { return "Claude/GPT" }
+        if lower.contains("claude") { return "Claude" }
+        if lower.contains("gpt") { return "GPT" }
+        let cleaned = raw
+            .replacingOccurrences(of: " Models", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: " Model", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "额度" : cleaned
+    }
+
+    private static func antigravityWindowRank(_ bucket: [String: Any]) -> Int {
+        let window = (JSONValue.string(bucket["window"]) ?? "").lowercased()
+        let id = (JSONValue.string(bucket["id"]) ?? "").lowercased()
+        if window == "5h" || id.hasSuffix("-5h") { return 0 }
+        if window == "daily" || id.hasSuffix("-daily") { return 1 }
+        if window == "weekly" || id.hasSuffix("-weekly") { return 2 }
+        if window == "monthly" || id.hasSuffix("-monthly") { return 3 }
+        return 4
+    }
+
+    private static func antigravityBucketLabel(groupShort: String, bucket: [String: Any], includeGroup: Bool) -> String {
+        let window = (JSONValue.string(bucket["window"]) ?? "").lowercased()
+        let id = (JSONValue.string(bucket["id"]) ?? "").lowercased()
+        let name = (JSONValue.string(bucket["name"]) ?? "").lowercased()
+        let windowText: String
+        if window == "5h" || id.hasSuffix("-5h") || name.contains("five hour") {
+            windowText = includeGroup ? "5h" : "5 小时"
+        } else if window == "weekly" || id.hasSuffix("-weekly") || name.contains("weekly") {
+            windowText = includeGroup ? "周" : "7 天"
+        } else if window == "daily" || id.hasSuffix("-daily") || name.contains("daily") {
+            windowText = includeGroup ? "日" : "每日"
+        } else if window == "monthly" || id.hasSuffix("-monthly") || name.contains("monthly") {
+            windowText = includeGroup ? "月" : "每月"
+        } else if !window.isEmpty {
+            windowText = window
+        } else {
+            windowText = "额度"
+        }
+        return includeGroup ? "\(groupShort) \(windowText)" : windowText
+    }
+}
+
+enum ProcessEnvironment {
+    private static let strippedKeys: Set<String> = [
+        "HTTP_PROXY", "http_proxy",
+        "HTTPS_PROXY", "https_proxy",
+        "ALL_PROXY", "all_proxy",
+        "NO_PROXY", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    ]
+
+    /// 剥离可能从临时终端继承的失效代理与证书变量，并注入当前 macOS 系统代理设置。
+    static func sanitized(
+        base: [String: String],
+        systemProxySettings: [String: Any],
+        home: String
+    ) -> [String: String] {
+        var env = base.filter { !strippedKeys.contains($0.key) }
+        env["HOME"] = env["HOME"] ?? home
+        let extraPaths = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        let existingPath = env["PATH"] ?? ""
+        let merged = (extraPaths + existingPath.split(separator: ":").map(String.init))
+            .reduce(into: [String]()) { acc, item in
+                if !item.isEmpty && !acc.contains(item) { acc.append(item) }
+            }
+        env["PATH"] = merged.joined(separator: ":")
+
+        for (key, value) in proxyVariables(from: systemProxySettings) {
+            env[key] = value
+        }
+        return env
+    }
+
+    static func proxyVariables(from settings: [String: Any]) -> [String: String] {
+        var vars: [String: String] = [:]
+        if let enabled = JSONValue.quantity(settings["HTTPEnable"]), enabled != 0,
+           let host = JSONValue.string(settings["HTTPProxy"]), !host.isEmpty,
+           let port = JSONValue.quantity(settings["HTTPPort"]), port > 0 {
+            let url = "http://\(host):\(Int(port))"
+            vars["HTTP_PROXY"] = url
+            vars["http_proxy"] = url
+        }
+        if let enabled = JSONValue.quantity(settings["HTTPSEnable"]), enabled != 0,
+           let host = JSONValue.string(settings["HTTPSProxy"]), !host.isEmpty,
+           let port = JSONValue.quantity(settings["HTTPSPort"]), port > 0 {
+            let url = "http://\(host):\(Int(port))"
+            vars["HTTPS_PROXY"] = url
+            vars["https_proxy"] = url
+        }
+        if let enabled = JSONValue.quantity(settings["SOCKSEnable"]), enabled != 0,
+           let host = JSONValue.string(settings["SOCKSProxy"]), !host.isEmpty,
+           let port = JSONValue.quantity(settings["SOCKSPort"]), port > 0 {
+            let url = "socks5://\(host):\(Int(port))"
+            vars["ALL_PROXY"] = url
+            vars["all_proxy"] = url
+        }
+        if !vars.isEmpty, let exceptions = settings["ExceptionsList"] as? [String], !exceptions.isEmpty {
+            let joined = exceptions.joined(separator: ",")
+            vars["NO_PROXY"] = joined
+            vars["no_proxy"] = joined
+        }
+        return vars
     }
 }
 

@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import Security
 import SQLite3
@@ -21,13 +22,37 @@ struct UsageService {
         return URLSession(configuration: config)
     }()
 
-    func fetch() async -> [ProviderReading] {
-        async let codex = fetchCodex()
-        async let kimi = fetchKimi()
-        let secrets = loadCursorSecrets()
-        async let cursor = fetchCursor(secrets)
-        async let grok = fetchGrok(secrets)
-        return await [cursor, grok, codex, kimi]
+    func fetch(providers: [Provider] = Provider.allCases) async -> [ProviderReading] {
+        guard !providers.isEmpty else { return [] }
+        let needsCursorSecrets = providers.contains(.cursor) || providers.contains(.grokBot)
+        let cursorSecrets = needsCursorSecrets ? loadCursorSecrets() : nil
+        return await withTaskGroup(of: (Int, ProviderReading).self) { group in
+            for (index, provider) in providers.enumerated() {
+                group.addTask {
+                    let reading: ProviderReading
+                    switch provider {
+                    case .cursor:
+                        reading = await fetchCursor(cursorSecrets!)
+                    case .grokBot:
+                        reading = await fetchGrok(cursorSecrets!)
+                    case .codex:
+                        reading = await fetchCodex()
+                    case .kimi:
+                        reading = await fetchKimi()
+                    case .qoder:
+                        reading = await fetchQoder()
+                    case .antigravity:
+                        reading = await fetchAntigravity()
+                    }
+                    return (index, reading)
+                }
+            }
+            var ordered: [(Int, ProviderReading)] = []
+            for await entry in group {
+                ordered.append(entry)
+            }
+            return ordered.sorted { $0.0 < $1.0 }.map(\.1)
+        }
     }
 
     // MARK: Cursor + Grok Bot
@@ -189,31 +214,40 @@ struct UsageService {
     private func readCursorDB(key: String) throws -> String {
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+        return try readStateDB(
+            path: path,
+            key: key,
+            missingFile: "没有找到 Cursor 的登录数据，请先打开并登录 Cursor",
+            unreadable: "暂时读不到 Cursor 的登录数据",
+            missingKey: "Cursor 里还没有登录")
+    }
+
+    private func readStateDB(path: URL, key: String, missingFile: String, unreadable: String, missingKey: String) throws -> String {
         guard FileManager.default.fileExists(atPath: path.path) else {
-            throw ServiceError.message("没有找到 Cursor 的登录数据，请先打开并登录 Cursor")
+            throw ServiceError.message(missingFile)
         }
         let encoded = path.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path.path
         let uri = "file://\(encoded)?mode=ro"
         var db: OpaquePointer?
         guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK, let db else {
-            throw ServiceError.message("暂时读不到 Cursor 的登录数据")
+            throw ServiceError.message(unreadable)
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 3_000)
         var statement: OpaquePointer?
         let sql = "SELECT value FROM ItemTable WHERE key = ? LIMIT 1"
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-            throw ServiceError.message("暂时读不到 Cursor 的登录数据")
+            throw ServiceError.message(unreadable)
         }
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_text(statement, 1, key, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         guard sqlite3_step(statement) == SQLITE_ROW else {
-            throw ServiceError.message("Cursor 里还没有登录")
+            throw ServiceError.message(missingKey)
         }
         if let text = sqlite3_column_text(statement, 0) {
             return String(cString: text)
         }
-        throw ServiceError.message("Cursor 里还没有登录")
+        throw ServiceError.message(missingKey)
     }
 
     private func cursorKeychainPassword() throws -> String {
@@ -255,6 +289,153 @@ struct UsageService {
             access: access,
             refresh: JSONValue.string(tokens["refresh_token"]),
             account: JSONValue.string(tokens["account_id"]))
+    }
+
+    // MARK: Qoder
+
+    private struct QoderLogin {
+        var token: String
+        var baseURL: String
+    }
+
+    /// 资源包在 Qoder CN 的账号上。有这份登录就用它，否则再读 Qoder IDE。两边都不刷新 token。
+    private func fetchQoder() async -> ProviderReading {
+        do {
+            let login = try loadQoderLogin()
+            let headers = [
+                "Authorization": "Bearer \(login.token)",
+                "Accept": "application/json",
+            ]
+            let (status, data) = try await get(login.baseURL + "/sash/api/v2/me/usage", headers: headers)
+            guard status == 200, let json = JSONValue.object(data) else {
+                return .failed("Qoder", status == 401 ? "登录已过期，请打开 Qoder 重新登录" : "用量接口暂时不可用（\(status)）")
+            }
+            var plan: [String: Any]?
+            if let (planStatus, planData) = try? await get(login.baseURL + "/api/v2/user/plan", headers: headers),
+               planStatus == 200 {
+                plan = JSONValue.object(planData)
+            }
+            return UsageParsers.qoder(json, plan: plan)
+        } catch let error as ServiceError {
+            return .failed("Qoder", error.description)
+        } catch {
+            return .failed("Qoder", "网络请求失败")
+        }
+    }
+
+    private func loadQoderLogin() throws -> QoderLogin {
+        if FileManager.default.fileExists(atPath: qoderCNAuthURL().path) {
+            return try loadQoderCNLogin()
+        }
+        return try loadQoderIDELogin()
+    }
+
+    private func loadQoderCNLogin() throws -> QoderLogin {
+        let url = qoderCNAuthURL()
+        guard let bytes = try? Data(contentsOf: url), !bytes.isEmpty else {
+            throw ServiceError.message("没有找到 Qoder 的登录数据，请先打开并登录 Qoder")
+        }
+        let json = try decryptQoderSecret(bytes, password: try qoderKeychainPassword(
+            service: "Qoder CN App Safe Storage",
+            account: "Qoder CN App Key",
+            missing: "找不到 Qoder 的钥匙串项，请先打开并登录 Qoder",
+            denied: "需要允许读取钥匙串里的 Qoder CN App Safe Storage"))
+        guard let token = JSONValue.string(json["token"])?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+            throw ServiceError.message("Qoder 里还没有登录")
+        }
+        return QoderLogin(token: token, baseURL: qoderAPIBase(JSONValue.string(json["authenticationContext"])))
+    }
+
+    private func qoderCNAuthURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/com.qodercn.app.stable/auth.v1.dat")
+    }
+
+    private func qoderAPIBase(_ context: String?) -> String {
+        let fallback = "https://openapi.qoder.com.cn"
+        guard let context, let data = context.data(using: .utf8),
+              let list = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return fallback }
+        for item in list {
+            guard let raw = item as? String, let url = URL(string: raw), url.scheme == "https",
+                  let host = url.host?.lowercased(),
+                  host == "openapi.qoder.com.cn" || host == "openapi.qoder.cn" || host == "openapi.qoder.sh" else { continue }
+            return "https://\(host)"
+        }
+        return fallback
+    }
+
+    private func loadQoderIDELogin() throws -> QoderLogin {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Qoder/User/globalStorage/state.vscdb")
+        let stored = try readStateDB(
+            path: path,
+            key: "secret://aicoding.auth.userInfo",
+            missingFile: "没有找到 Qoder 的登录数据，请先打开并登录 Qoder",
+            unreadable: "暂时读不到 Qoder 的登录数据",
+            missingKey: "Qoder 里还没有登录")
+        guard let envelope = JSONValue.object(Data(stored.utf8)),
+              let numbers = envelope["data"] as? [Any] else {
+            throw ServiceError.message("认不出 Qoder 保存的登录格式")
+        }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(numbers.count)
+        for number in numbers {
+            guard let value = JSONValue.quantity(number), value >= 0, value <= 255 else {
+                throw ServiceError.message("Qoder 登录数据已损坏")
+            }
+            bytes.append(UInt8(value))
+        }
+        let json = try decryptQoderSecret(Data(bytes), password: try qoderKeychainPassword(
+            service: "Qoder Safe Storage",
+            account: "Qoder Key",
+            missing: "找不到 Qoder 的钥匙串项，请先打开并登录 Qoder",
+            denied: "需要允许读取钥匙串里的 Qoder Safe Storage"))
+        guard let token = JSONValue.string(json["token"])?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+            throw ServiceError.message("Qoder 里还没有登录")
+        }
+        return QoderLogin(token: token, baseURL: qoderOpenAPI(JSONValue.string(json["cloudType"])))
+    }
+
+    private func decryptQoderSecret(_ bytes: Data, password: String) throws -> [String: Any] {
+        guard bytes.starts(with: [0x76, 0x31, 0x30]) else {
+            throw ServiceError.message("认不出 Qoder 保存的登录格式")
+        }
+        guard let plain = electronDecrypt(password: password, ciphertext: bytes.dropFirst(3)),
+              let json = JSONValue.object(Data(plain.utf8)) else {
+            throw ServiceError.message("无法解密 Qoder 登录，请在钥匙串提示里选择「始终允许」")
+        }
+        return json
+    }
+
+    private func qoderOpenAPI(_ cloudType: String?) -> String {
+        let value = (cloudType ?? "").lowercased()
+        if value.contains("cn") || value.contains("china") {
+            return "https://openapi.qoder.com.cn"
+        }
+        return "https://openapi.qoder.sh"
+    }
+
+    private func qoderKeychainPassword(service: String, account: String, missing: String, denied: String) throws -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data, let password = String(data: data, encoding: .utf8) else {
+            switch status {
+            case errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed:
+                throw ServiceError.message(denied)
+            case errSecItemNotFound:
+                throw ServiceError.message(missing)
+            default:
+                throw ServiceError.message("读取钥匙串失败（\(status)）")
+            }
+        }
+        return password.replacingOccurrences(of: "\u{0}", with: "")
     }
 
     // MARK: Kimi
@@ -457,6 +638,153 @@ struct UsageService {
     private func readJSON(_ url: URL) -> [String: Any]? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return JSONValue.object(data)
+    }
+
+    // MARK: Antigravity
+
+    private func fetchAntigravity() async -> ProviderReading {
+        guard let binary = findAntigravityCLI() else {
+            return .failed("Antigravity", "没有找到 agy 命令，请先安装 Antigravity CLI")
+        }
+        let result = await runProcess(executable: binary, arguments: ["usage", "--json"], timeout: 30)
+        if result.timedOut {
+            return .failed("Antigravity", "读取用量超时")
+        }
+        if let json = parseAntigravityJSON(result.stdout) {
+            return UsageParsers.antigravity(json)
+        }
+        let combined = (result.stderr + "\n" + result.stdout).lowercased()
+        if combined.contains("unauthenticated") || combined.contains("not logged in") || combined.contains("sign in") {
+            return .failed("Antigravity", "Antigravity 未登录，请先运行 agy 登录")
+        }
+        if combined.contains("proxyconnect") {
+            return .failed("Antigravity", "代理连接失败，请检查网络或代理设置")
+        }
+        if combined.contains("connection refused") || combined.contains("no such host") || combined.contains("i/o timeout") {
+            return .failed("Antigravity", "网络请求失败")
+        }
+        if result.exitCode != 0 {
+            return .failed("Antigravity", "agy 执行失败（\(result.exitCode)）")
+        }
+        return .failed("Antigravity", "无法解析 Antigravity 用量输出")
+    }
+
+    private func findAntigravityCLI() -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let override = ProcessInfo.processInfo.environment["ANTIGRAVITY_CLI_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            candidates.append(override)
+        }
+        let home = fm.homeDirectoryForCurrentUser.path
+        candidates.append(contentsOf: [
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/usr/bin/agy",
+        ])
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append("\(dir)/agy")
+            }
+        }
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    private func parseAntigravityJSON(_ stdout: String) -> [String: Any]? {
+        let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let json = JSONValue.object(Data(trimmed.utf8)) {
+            return json
+        }
+        for line in trimmed.split(whereSeparator: \.isNewline).reversed() {
+            let candidate = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.hasPrefix("{"), let json = JSONValue.object(Data(candidate.utf8)) {
+                return json
+            }
+        }
+        return nil
+    }
+
+    private struct ProcessResult {
+        var exitCode: Int32
+        var stdout: String
+        var stderr: String
+        var timedOut: Bool
+    }
+
+    private func runProcess(executable: String, arguments: [String], timeout: TimeInterval) async -> ProcessResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
+                let homeURL = FileManager.default.homeDirectoryForCurrentUser
+                process.currentDirectoryURL = homeURL
+                process.standardInput = FileHandle.nullDevice
+                let proxySettings = (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) ?? [:]
+                process.environment = ProcessEnvironment.sanitized(
+                    base: ProcessInfo.processInfo.environment,
+                    systemProxySettings: proxySettings,
+                    home: homeURL.path)
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                let lock = NSLock()
+                var timedOut = false
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(returning: ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription, timedOut: false))
+                    return
+                }
+
+                let timer = DispatchWorkItem {
+                    lock.lock()
+                    timedOut = true
+                    lock.unlock()
+                    if process.isRunning {
+                        process.terminate()
+                    }
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+
+                var outData = Data()
+                var errData = Data()
+                let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+
+                process.waitUntilExit()
+                timer.cancel()
+                group.wait()
+
+                lock.lock()
+                let didTimeout = timedOut
+                lock.unlock()
+
+                continuation.resume(returning: ProcessResult(
+                    exitCode: process.terminationStatus,
+                    stdout: String(data: outData, encoding: .utf8) ?? "",
+                    stderr: String(data: errData, encoding: .utf8) ?? "",
+                    timedOut: didTimeout))
+            }
+        }
     }
 
     // MARK: HTTP

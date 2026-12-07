@@ -156,6 +156,215 @@ func runSelfTest() -> Int32 {
     check("kimi gift names", twoGifts.map(\.label) == ["邀请奖励", "赠送"])
     check("kimi gift string ratio", twoGifts.first.map { UsageFormat.percent($0.remainingPercent) } == "50%")
 
+    let qoder = UsageParsers.qoder([
+        "displayMode": "qoder",
+        "qoderUsage": [
+            "userType": "personal_standard",
+            "totalUsagePercentage": 0.6,
+            "expiresAt": 2_534_022_144_00000,
+            "refreshAt": 1_767_225_600_000,
+            "userQuota": [
+                "total": 100,
+                "used": 60,
+                "remaining": 40,
+                "percentage": 0.6,
+                "unit": "credits",
+            ],
+            "addOnQuota": [
+                "total": 20,
+                "remaining": 5,
+                "percentage": 0.75,
+            ],
+            "dedicatedResourcePackages": [
+                [
+                    "id": "gift",
+                    "name": "Gift",
+                    "status": "QUOTA_DETAIL_STATUS_ACTIVE",
+                    "total": 100,
+                    "used": 20,
+                    "remaining": 80,
+                    "percentage": 0.2,
+                    "expiresAt": 1_795_866_963_241,
+                    "displayLabels": [[
+                        "dimension": "title",
+                        "value": "New user gift",
+                        "valueI18n": ["zh-CN": "新用户赠送"],
+                    ]],
+                ],
+                [
+                    "name": "过期包",
+                    "status": "QUOTA_DETAIL_STATUS_EXPIRED",
+                    "total": 50,
+                    "remaining": 50,
+                ],
+            ],
+            "isPlanQuotaProrated": true,
+        ],
+    ], plan: ["plan_tier_name": "Pro"])
+    check("qoder plan", qoder.plan == "Pro")
+    check("qoder labels", qoder.meters.map(\.label) == ["额度", "资源包", "新用户赠送"])
+    check("qoder remaining", qoder.meters.map { UsageFormat.percent($0.remainingPercent) } == ["40%", "25%", "80%"])
+    check("qoder gift expiry", qoder.meters.last?.resetAt != nil)
+    check("qoder footnote", qoder.meters.first?.footnote == "剩余 40 / 100")
+    check("qoder uses refresh time", qoder.meters.first?.resetAt != nil)
+    check("qoder prorated note", qoder.notes == ["套餐额度按剩余天数折算"])
+
+    let emptyQuota = UsageParsers.qoder([
+        "displayMode": "qoder",
+        "qoderUsage": [
+            "isQuotaExceeded": true,
+            "expiresAt": 2_534_022_144_00000,
+            "userQuota": ["total": 0, "used": 0, "remaining": 0, "percentage": 0, "unit": "credits"],
+        ],
+    ], plan: ["plan_tier_name": "Free"])
+    check("qoder empty plan", emptyQuota.plan == "Free")
+    check("qoder empty remaining", emptyQuota.meters.first?.remainingPercent == 0)
+    check("qoder empty footnote", emptyQuota.meters.first?.footnote == "没有包含额度")
+    check("qoder empty has no reset", emptyQuota.meters.first?.resetAt == nil)
+
+    let fractionOnly = UsageParsers.qoder([
+        "userQuota": ["percentage": 0.2],
+    ])
+    check("qoder fraction percentage", fractionOnly.meters.first.map { UsageFormat.percent($0.remainingPercent) } == "80%")
+
+    let percentOnly = UsageParsers.qoder([
+        "userQuota": ["percentage": 15],
+    ])
+    check("qoder whole percentage", percentOnly.meters.first.map { UsageFormat.percent($0.remainingPercent) } == "85%")
+
+    let enterprise = UsageParsers.qoder(["displayMode": "enterprise"])
+    check("qoder enterprise", enterprise.error != nil && enterprise.meters.isEmpty)
+
+    let antigravity = UsageParsers.antigravity([
+        "status": "SUCCESS",
+        "command": [
+            "name": "usage",
+            "data": [
+                "groups": [
+                    [
+                        "name": "Gemini Models",
+                        "buckets": [
+                            [
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.5533767342567444,
+                                "reset_time": "2026-12-13T02:58:03Z",
+                            ],
+                            [
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.7449890375137329,
+                                "reset_time": "2026-12-07T18:31:25Z",
+                            ],
+                        ],
+                    ],
+                    [
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            [
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0,
+                                "reset_time": "2026-12-12T02:19:38Z",
+                            ],
+                            [
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "disabled": true,
+                                "remaining_fraction": 1,
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ])
+    check("antigravity labels", antigravity.meters.map(\.label) == ["Gemini 5h", "Gemini 周", "Claude/GPT 周"])
+    check("antigravity percents", antigravity.meters.map { UsageFormat.percent($0.remainingPercent) } == ["74.5%", "55.3%", "0%"])
+    check("antigravity exhausted footnote", antigravity.meters.last?.footnote == "已用尽")
+    check("antigravity resets", antigravity.meters.allSatisfy { $0.resetAt != nil })
+    check("antigravity bar pieces", BarTitle.pieces(for: antigravity).map(\.text) == ["Antigravity", "74.5%", "·", "55.3%", "·", "0%"])
+
+    let agySingleGroup = UsageParsers.antigravity([
+        "status": "SUCCESS",
+        "command": [
+            "name": "usage",
+            "data": [
+                "groups": [[
+                    "name": "Gemini Models",
+                    "buckets": [
+                        ["id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8],
+                        ["id": "gemini-5h", "window": "5h", "remaining_fraction": 0.9],
+                    ],
+                ]],
+            ],
+        ],
+    ])
+    check("antigravity single group labels", agySingleGroup.meters.map(\.label) == ["5 小时", "7 天"])
+
+    let agyUnauth = UsageParsers.antigravity(["status": "ERROR", "error": "unauthenticated: please sign in"])
+    check("antigravity unauth error", agyUnauth.error?.contains("未登录") == true && agyUnauth.meters.isEmpty)
+
+    let strippedEnv = ProcessEnvironment.sanitized(
+        base: [
+            "HTTP_PROXY": "http://127.0.0.1:58197",
+            "HTTPS_PROXY": "http://127.0.0.1:58197",
+            "SSL_CERT_FILE": "/tmp/missing.pem",
+            "PATH": "/usr/bin:/bin",
+        ],
+        systemProxySettings: [:],
+        home: "/Users/test")
+    check("env strips stale proxy", strippedEnv["HTTP_PROXY"] == nil && strippedEnv["HTTPS_PROXY"] == nil && strippedEnv["SSL_CERT_FILE"] == nil)
+    check("env prepends local bin", strippedEnv["PATH"]?.hasPrefix("/Users/test/.local/bin:") == true)
+
+    let proxiedEnv = ProcessEnvironment.sanitized(
+        base: ["HTTPS_PROXY": "http://127.0.0.1:58197"],
+        systemProxySettings: [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": 7890,
+            "HTTPSEnable": 1,
+            "HTTPSProxy": "127.0.0.1",
+            "HTTPSPort": 7890,
+            "ExceptionsList": ["localhost", "127.0.0.1"],
+        ],
+        home: "/Users/test")
+    check("env uses system proxy", proxiedEnv["HTTPS_PROXY"] == "http://127.0.0.1:7890" && proxiedEnv["HTTP_PROXY"] == "http://127.0.0.1:7890")
+    check("env uses system proxy exceptions", proxiedEnv["NO_PROXY"] == "localhost,127.0.0.1")
+
+    var visibility = ProviderVisibility()
+    check("visibility default all visible", visibility.visibleProviders == Provider.allCases && !visibility.hasHidden)
+    let kimiVisibleAfterToggle = visibility.toggle(.kimi)
+    check("visibility hide kimi", !kimiVisibleAfterToggle && !visibility.isVisible(.kimi) && visibility.hasHidden)
+    check("visibility excludes kimi", visibility.visibleProviders == [.cursor, .grokBot, .codex, .qoder, .antigravity])
+    let filteredReadings = visibility.filter([cursor, grok, codex, kimiCode, qoder, antigravity])
+    check("visibility filter readings", filteredReadings.map(\.name) == ["Cursor", "Grok Bot", "Codex", "Qoder", "Antigravity"])
+
+    let testSuite = "com.hanzhang.quotabar.selftest.\(UUID().uuidString)"
+    if let defaults = UserDefaults(suiteName: testSuite) {
+        visibility.save(to: defaults)
+        var loaded = ProviderVisibility.load(from: defaults)
+        check("visibility persistence roundtrip", loaded == visibility)
+        defaults.set(["kimi", "unknown_provider"], forKey: ProviderVisibility.defaultsKey)
+        loaded = ProviderVisibility.load(from: defaults)
+        check("visibility ignores unknown ids", loaded.hidden == [.kimi])
+        loaded.showAll()
+        loaded.save(to: defaults)
+        check("visibility showAll clears hidden", ProviderVisibility.load(from: defaults).visibleProviders == Provider.allCases)
+        defaults.removePersistentDomain(forName: testSuite)
+    } else {
+        check("visibility test suite created", false)
+    }
+
+    var allHidden = ProviderVisibility(hidden: Set(Provider.allCases))
+    check("visibility all hidden", allHidden.visibleProviders.isEmpty && allHidden.hasHidden)
+    allHidden.toggle(.kimi)
+    check("visibility restore single provider", allHidden.visibleProviders == [.kimi])
+
     if failed == 0 {
         print("self-test passed")
         return 0
