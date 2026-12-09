@@ -85,6 +85,32 @@ struct ProviderVisibility: Equatable {
     }
 }
 
+enum BarDisplayStyle: String, CaseIterable, Equatable {
+    case icon
+    case text
+
+    static let defaultsKey = "barDisplayStyle"
+
+    var displayName: String {
+        switch self {
+        case .icon: return "图标"
+        case .text: return "文字"
+        }
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> BarDisplayStyle {
+        guard let raw = defaults.string(forKey: defaultsKey),
+              let parsed = BarDisplayStyle(rawValue: raw) else {
+            return .icon
+        }
+        return parsed
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
 struct Meter: Equatable {
     var label: String
     /// 剩余比例，0...100。
@@ -108,6 +134,14 @@ struct ProviderReading: Equatable {
 enum UsageFormat {
     static func remaining(usedPercent: Double) -> Double {
         min(100, max(0, 100 - usedPercent))
+    }
+
+    static func used(remainingPercent: Double) -> Double {
+        min(100, max(0, 100 - remainingPercent))
+    }
+
+    static func usedFraction(remainingPercent: Double) -> Double {
+        used(remainingPercent: remainingPercent) / 100.0
     }
 
     static func percent(_ value: Double) -> String {

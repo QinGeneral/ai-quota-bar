@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 func runSelfTest() -> Int32 {
@@ -81,6 +82,9 @@ func runSelfTest() -> Int32 {
 
     let soon = Date().addingTimeInterval(90 * 60)
     check("reset text", UsageFormat.resetText(soon).contains("1 小时"))
+    check("used percent normal", abs(UsageFormat.used(remainingPercent: 73.4) - 26.6) < 0.0001)
+    check("used percent clamp bounds", UsageFormat.used(remainingPercent: 120) == 0 && UsageFormat.used(remainingPercent: -5) == 100)
+    check("used fraction bounds", UsageFormat.usedFraction(remainingPercent: 100) == 0 && UsageFormat.usedFraction(remainingPercent: 0) == 1 && abs(UsageFormat.usedFraction(remainingPercent: 25) - 0.75) < 0.0001)
 
     let kimiCode = UsageParsers.kimi([[
         "usage": [
@@ -364,6 +368,31 @@ func runSelfTest() -> Int32 {
     check("visibility all hidden", allHidden.visibleProviders.isEmpty && allHidden.hasHidden)
     allHidden.toggle(.kimi)
     check("visibility restore single provider", allHidden.visibleProviders == [.kimi])
+
+    let styleSuite = "com.hanzhang.quotabar.styletest.\(UUID().uuidString)"
+    if let defaults = UserDefaults(suiteName: styleSuite) {
+        check("display style defaults to icon", BarDisplayStyle.load(from: defaults) == .icon)
+        BarDisplayStyle.text.save(to: defaults)
+        check("display style persists text", BarDisplayStyle.load(from: defaults) == .text)
+        BarDisplayStyle.icon.save(to: defaults)
+        check("display style persists icon", BarDisplayStyle.load(from: defaults) == .icon)
+        defaults.set("invalid", forKey: BarDisplayStyle.defaultsKey)
+        check("display style ignores invalid value", BarDisplayStyle.load(from: defaults) == .icon)
+        defaults.removePersistentDomain(forName: styleSuite)
+    } else {
+        check("display style test suite created", false)
+    }
+
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    let iconsDir = executable
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Resources/Icons")
+    for provider in Provider.allCases {
+        let iconURL = iconsDir.appendingPathComponent("\(provider.rawValue).png")
+        let image = NSImage(contentsOf: iconURL)
+        check("bundled icon \(provider.rawValue)", image != nil && (image?.size.width ?? 0) > 0)
+    }
 
     if failed == 0 {
         print("self-test passed")

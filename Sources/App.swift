@@ -65,11 +65,44 @@ final class OnceRunner: NSObject, NSApplicationDelegate {
 }
 
 @MainActor
+enum ProviderIcons {
+    private static var cache: [Provider: NSImage] = [:]
+
+    static func image(for provider: Provider, pointSize: CGFloat = 15) -> NSImage? {
+        let base: NSImage?
+        if let cached = cache[provider] {
+            base = cached
+        } else if let url = iconURL(for: provider), let loaded = NSImage(contentsOf: url) {
+            cache[provider] = loaded
+            base = loaded
+        } else {
+            base = nil
+        }
+        guard let copy = base?.copy() as? NSImage else { return nil }
+        copy.size = NSSize(width: pointSize, height: pointSize)
+        return copy
+    }
+
+    static func iconURL(for provider: Provider) -> URL? {
+        if let url = Bundle.main.url(forResource: provider.rawValue, withExtension: "png", subdirectory: "Icons") {
+            return url
+        }
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let candidate = executable
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Icons/\(provider.rawValue).png")
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+}
+
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var readings: [ProviderReading] = []
     private var visibility = ProviderVisibility.load()
+    private var displayStyle = BarDisplayStyle.load()
     private var updatedAt: Date?
     private var refreshing = false
     private var pendingRefresh = false
@@ -158,13 +191,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let title = NSMutableAttributedString()
+        let iconSpaceFont = NSFont.systemFont(ofSize: 10)
         for (index, reading) in readings.enumerated() {
             if index > 0 {
                 title.append(NSAttributedString(string: "   ", attributes: [.font: nameFont]))
             }
-            for (pieceIndex, piece) in BarTitle.pieces(for: reading).enumerated() {
+            let pieces = BarTitle.pieces(for: reading)
+            let icon = displayStyle == .icon
+                ? Provider(displayName: reading.name).flatMap { ProviderIcons.image(for: $0, pointSize: 15) }
+                : nil
+            for (pieceIndex, piece) in pieces.enumerated() {
+                if pieceIndex == 0, let icon {
+                    title.append(iconAttachment(icon, pointSize: 15))
+                    continue
+                }
                 if pieceIndex > 0 {
-                    title.append(NSAttributedString(string: " ", attributes: [.font: nameFont]))
+                    let separatorFont = (pieceIndex == 1 && icon != nil) ? iconSpaceFont : nameFont
+                    title.append(NSAttributedString(string: " ", attributes: [.font: separatorFont]))
                 }
                 let color = piece.remaining.map(percentColor) ?? NSColor.labelColor
                 let font = piece.remaining == nil ? nameFont : valueFont
@@ -194,10 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let sharedReset = sharedResetDate(reading.meters)
             for meter in reading.meters {
-                menu.addItem(meterItem(meter))
-                if sharedReset == nil, let reset = meter.resetAt {
-                    menu.addItem(plain(UsageFormat.resetText(reset), color: .secondaryLabelColor))
-                }
+                let resetText = sharedReset == nil ? meter.resetAt.map { UsageFormat.resetText($0) } : nil
+                menu.addItem(meterItem(meter, resetText: resetText))
             }
             for note in reading.notes {
                 menu.addItem(plain(note, color: .secondaryLabelColor))
@@ -220,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshItem.target = self
         menu.addItem(refreshItem)
         menu.addItem(visibilityMenuItem())
+        menu.addItem(displayStyleMenuItem())
         let loginItem = NSMenuItem(title: "登录时打开", action: #selector(toggleLogin), keyEquivalent: "")
         loginItem.target = self
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -229,11 +271,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
+    private func iconAttachment(_ image: NSImage, pointSize: CGFloat) -> NSAttributedString {
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        attachment.bounds = CGRect(x: 0, y: -2.5, width: pointSize, height: pointSize)
+        return NSAttributedString(attachment: attachment)
+    }
+
     private func header(_ reading: ProviderReading) -> NSMenuItem {
-        let text = NSMutableAttributedString(string: reading.name, attributes: [
+        let text = NSMutableAttributedString()
+        if let provider = Provider(displayName: reading.name),
+           let icon = ProviderIcons.image(for: provider, pointSize: 15) {
+            text.append(iconAttachment(icon, pointSize: 15))
+            text.append(NSAttributedString(string: "  ", attributes: [
+                .font: NSFont.systemFont(ofSize: 10),
+            ]))
+        }
+        text.append(NSAttributedString(string: reading.name, attributes: [
             .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
             .foregroundColor: NSColor.labelColor,
-        ])
+        ]))
         if let plan = reading.plan, !plan.lowercased().contains(reading.name.lowercased()) {
             text.append(NSAttributedString(string: "   \(plan)", attributes: [
                 .font: NSFont.systemFont(ofSize: 12),
@@ -246,29 +303,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    private func meterItem(_ meter: Meter) -> NSMenuItem {
-        let font = NSFont.systemFont(ofSize: 13)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.tabStops = [
-            NSTextTab(textAlignment: .left, location: 96),
-            NSTextTab(textAlignment: .right, location: 186),
-        ]
-        let text = NSMutableAttributedString()
-        let base: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: paragraph, .foregroundColor: NSColor.labelColor]
-        text.append(NSAttributedString(string: meter.label + "\t剩余\t", attributes: base))
-        text.append(NSAttributedString(string: UsageFormat.percent(meter.remainingPercent), attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold),
-            .paragraphStyle: paragraph,
-            .foregroundColor: percentColor(meter.remainingPercent),
-        ]))
-        if let footnote = meter.footnote {
-            text.append(NSAttributedString(string: "  " + footnote, attributes: [
-                .font: font,
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]))
-        }
+    private func meterItem(_ meter: Meter, resetText: String?) -> NSMenuItem {
         let item = NSMenuItem()
-        item.attributedTitle = text
+        let fill = meter.footnote == "没有包含额度"
+            ? NSColor.tertiaryLabelColor
+            : progressColor(meter.remainingPercent)
+        item.view = MeterMenuView(
+            meter: meter,
+            resetText: resetText,
+            fillColor: fill,
+            remainingColor: percentColor(meter.remainingPercent))
         item.isEnabled = false
         return item
     }
@@ -296,6 +340,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return .labelColor
     }
 
+    private func progressColor(_ remaining: Double) -> NSColor {
+        if remaining < 15 { return .systemRed }
+        if remaining < 40 { return .systemOrange }
+        return .controlAccentColor
+    }
+
     private func visibilityMenuItem() -> NSMenuItem {
         let submenu = NSMenu(title: "显示工具")
         submenu.autoenablesItems = false
@@ -303,6 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let item = NSMenuItem(title: provider.displayName, action: #selector(toggleProvider(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = provider.rawValue
+            item.image = ProviderIcons.image(for: provider, pointSize: 14)
             item.state = visibility.isVisible(provider) ? .on : .off
             submenu.addItem(item)
         }
@@ -315,6 +366,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let root = NSMenuItem(title: "显示工具", action: nil, keyEquivalent: "")
         root.submenu = submenu
         return root
+    }
+
+    private func displayStyleMenuItem() -> NSMenuItem {
+        let submenu = NSMenu(title: "状态栏样式")
+        submenu.autoenablesItems = false
+        for style in BarDisplayStyle.allCases {
+            let item = NSMenuItem(title: style.displayName, action: #selector(selectDisplayStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = displayStyle == style ? .on : .off
+            submenu.addItem(item)
+        }
+        let root = NSMenuItem(title: "状态栏样式", action: nil, keyEquivalent: "")
+        root.submenu = submenu
+        return root
+    }
+
+    @objc private func selectDisplayStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = BarDisplayStyle(rawValue: raw),
+              style != displayStyle else { return }
+        displayStyle = style
+        displayStyle.save()
+        applyTitle()
+        rebuildMenu()
     }
 
     @objc private func refreshClicked() { refresh() }
@@ -362,4 +438,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+}
+
+private final class MeterMenuView: NSView {
+    private let meter: Meter
+    private let resetText: String?
+    private let fillColor: NSColor
+    private let remainingColor: NSColor
+
+    private static let horizontalPadding: CGFloat = 16
+    private static let defaultWidth: CGFloat = 290
+    private static let barHeight: CGFloat = 6
+
+    init(meter: Meter, resetText: String?, fillColor: NSColor, remainingColor: NSColor) {
+        self.meter = meter
+        self.resetText = resetText
+        self.fillColor = fillColor
+        self.remainingColor = remainingColor
+        let hasSubtitle = (resetText != nil) || (meter.footnote != nil)
+        let height: CGFloat = hasSubtitle ? 52 : 36
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.defaultWidth, height: height))
+        autoresizingMask = [.width]
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let pad = Self.horizontalPadding
+        let contentWidth = max(120, bounds.width - pad * 2)
+
+        let labelAttr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let usedPercent = UsageFormat.used(remainingPercent: meter.remainingPercent)
+        let stats = NSMutableAttributedString(string: "已用 \(UsageFormat.percent(usedPercent))", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        stats.append(NSAttributedString(string: " · 剩 ", attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ]))
+        stats.append(NSAttributedString(string: UsageFormat.percent(meter.remainingPercent), attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: remainingColor,
+        ]))
+
+        let statsSize = stats.size()
+        let maxLabelWidth = max(40, contentWidth - statsSize.width - 8)
+        let label = NSAttributedString(string: meter.label, attributes: labelAttr)
+        label.draw(
+            with: NSRect(x: pad, y: 4, width: maxLabelWidth, height: 17),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        stats.draw(at: NSPoint(x: pad + contentWidth - statsSize.width, y: 4.5))
+
+        let barY: CGFloat = 24
+        let barRect = NSRect(x: pad, y: barY, width: contentWidth, height: Self.barHeight)
+        let radius = Self.barHeight / 2
+        let trackPath = NSBezierPath(roundedRect: barRect, xRadius: radius, yRadius: radius)
+        NSColor.labelColor.withAlphaComponent(0.12).setFill()
+        trackPath.fill()
+
+        let fraction = CGFloat(UsageFormat.usedFraction(remainingPercent: meter.remainingPercent))
+        if fraction > 0 {
+            let fillWidth = max(Self.barHeight, contentWidth * fraction)
+            let fillRect = NSRect(x: pad, y: barY, width: min(contentWidth, fillWidth), height: Self.barHeight)
+            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius)
+            fillColor.setFill()
+            fillPath.fill()
+        }
+
+        let subtitleParts = [resetText, meter.footnote].compactMap { $0 }.filter { !$0.isEmpty }
+        if !subtitleParts.isEmpty {
+            let subtitle = NSAttributedString(
+                string: subtitleParts.joined(separator: " · "),
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11),
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ])
+            subtitle.draw(
+                with: NSRect(x: pad, y: 34, width: contentWidth, height: 15),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+    }
 }
