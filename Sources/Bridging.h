@@ -1,6 +1,8 @@
 #ifndef QUOTABAR_BRIDGING_H
 #define QUOTABAR_BRIDGING_H
 
+#include <libproc.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdint.h>
 

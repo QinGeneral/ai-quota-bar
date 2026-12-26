@@ -88,6 +88,7 @@ struct ProviderVisibility: Equatable {
 enum BarDisplayStyle: String, CaseIterable, Equatable {
     case icon
     case text
+    case compact
 
     static let defaultsKey = "barDisplayStyle"
 
@@ -95,6 +96,7 @@ enum BarDisplayStyle: String, CaseIterable, Equatable {
         switch self {
         case .icon: return "图标"
         case .text: return "文字"
+        case .compact: return "精简"
         }
     }
 
@@ -117,6 +119,30 @@ struct Meter: Equatable {
     var remainingPercent: Double
     var resetAt: Date?
     var footnote: String?
+
+    // 无配额或不限量时，不能用 100 - 剩余量推断消耗。
+    var isUnmetered: Bool {
+        footnote == "没有包含额度" || footnote == "不限量"
+    }
+}
+
+enum QuotaLevel {
+    case normal, low, critical
+
+    init(remaining: Double) {
+        self = remaining < 15 ? .critical : (remaining < 40 ? .low : .normal)
+    }
+}
+
+enum MeterMode: String, CaseIterable {
+    case remaining, used
+
+    var title: String { self == .remaining ? "剩余" : "已用" }
+
+    func percent(for meter: Meter) -> Double? {
+        guard !meter.isUnmetered else { return nil }
+        return self == .remaining ? meter.remainingPercent : UsageFormat.used(remainingPercent: meter.remainingPercent)
+    }
 }
 
 struct ProviderReading: Equatable {
@@ -125,9 +151,33 @@ struct ProviderReading: Equatable {
     var meters: [Meter]
     var notes: [String]
     var error: String?
+    var staleAt: Date? = nil
+
+    var isStale: Bool {
+        staleAt != nil
+    }
+
+    var sharedReset: Date? {
+        guard let first = meters.first?.resetAt,
+              meters.allSatisfy({ meter in
+                  guard let date = meter.resetAt else { return false }
+                  return abs(date.timeIntervalSince(first)) < 1
+              }) else { return nil }
+        return first
+    }
 
     static func failed(_ name: String, _ error: String) -> ProviderReading {
-        ProviderReading(name: name, plan: nil, meters: [], notes: [], error: error)
+        ProviderReading(name: name, plan: nil, meters: [], notes: [], error: error, staleAt: nil)
+    }
+
+    static func stale(from previous: ProviderReading, updatedAt: Date, error: String) -> ProviderReading {
+        ProviderReading(
+            name: previous.name,
+            plan: previous.plan,
+            meters: previous.meters,
+            notes: previous.notes,
+            error: error,
+            staleAt: updatedAt)
     }
 }
 
@@ -786,6 +836,37 @@ enum ProcessEnvironment {
         return env
     }
 
+    private static let minimalPassthroughKeys: [String] = [
+        "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "__CF_USER_TEXT_ENCODING",
+    ]
+
+    /// 为隔离模式下的 `agy usage --json` 构造最小环境变量：
+    /// 指向独立 HOME、极简系统 PATH（不包含 Homebrew / npm / Docker 路径），并仅注入当前 macOS 系统代理。
+    static func isolatedAntigravity(
+        base: [String: String],
+        systemProxySettings: [String: Any],
+        isolatedHome: String
+    ) -> [String: String] {
+        var env: [String: String] = [:]
+        for key in minimalPassthroughKeys {
+            if let value = base[key], !value.isEmpty {
+                env[key] = value
+            }
+        }
+        env["HOME"] = isolatedHome
+        env["XDG_CONFIG_HOME"] = "\(isolatedHome)/.config"
+        env["XDG_CACHE_HOME"] = "\(isolatedHome)/.cache"
+        env["PATH"] = "/usr/bin:/bin"
+        env["NO_COLOR"] = "1"
+        env["AGY_CLI_GRAPHICS"] = "off"
+        env["AGY_CLI_OSC94"] = "off"
+
+        for (key, value) in proxyVariables(from: systemProxySettings) {
+            env[key] = value
+        }
+        return env
+    }
+
     static func proxyVariables(from settings: [String: Any]) -> [String: String] {
         var vars: [String: String] = [:]
         if let enabled = JSONValue.quantity(settings["HTTPEnable"]), enabled != 0,
@@ -824,12 +905,18 @@ enum BarTitle {
         var remaining: Double?
     }
 
-    static func pieces(for reading: ProviderReading) -> [Piece] {
+    static func pieces(for reading: ProviderReading, style: BarDisplayStyle = .icon) -> [Piece] {
         if reading.error != nil, reading.meters.isEmpty {
             return [Piece(text: reading.name, remaining: nil), Piece(text: "!", remaining: 0)]
         }
         var pieces = [Piece(text: reading.name, remaining: nil)]
-        for (index, meter) in reading.meters.enumerated() {
+        var meters = reading.meters
+        if style == .compact {
+            // 空套餐的 0% 不应该盖过仍可用的资源包。
+            let lowest = meters.filter { !$0.isUnmetered }.min { $0.remainingPercent < $1.remainingPercent }
+            meters = (lowest ?? meters.first).map { [$0] } ?? []
+        }
+        for (index, meter) in meters.enumerated() {
             if index > 0 { pieces.append(Piece(text: "·", remaining: nil)) }
             pieces.append(Piece(text: UsageFormat.percent(meter.remainingPercent), remaining: meter.remainingPercent))
         }
@@ -845,6 +932,10 @@ enum BarTitle {
                 return "\(reading.name)：\(error)"
             }
             let body = reading.meters.map { "\($0.label) \(UsageFormat.percent($0.remainingPercent))" }.joined(separator: "，")
+            if reading.isStale {
+                let suffix = reading.error.map { "（数据已过期：\($0)）" } ?? "（数据已过期）"
+                return "\(reading.name) \(body)\(suffix)"
+            }
             return "\(reading.name) \(body)"
         }.joined(separator: "；")
     }

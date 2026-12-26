@@ -1,6 +1,6 @@
 APP := QuotaBar.app
 BIN := $(APP)/Contents/MacOS/QuotaBar
-SOURCES := Sources/decrypt.c Sources/Models.swift Sources/Service.swift Sources/App.swift Sources/SelfTest.swift
+SOURCES := Sources/decrypt.c $(wildcard Sources/*.swift)
 ICONS := $(wildcard Resources/Icons/*.png)
 INSTALL := $(HOME)/Applications/QuotaBar.app
 ARCH := $(shell uname -m)

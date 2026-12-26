@@ -12,37 +12,193 @@ enum ServiceError: Error, CustomStringConvertible {
     var description: String { switch self { case .message(let text): return text } }
 }
 
-struct UsageService {
-    var session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 20
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+/// 负责单个 Provider 的 single-flight 并发合并、失败退避以及上次成功额度的过期保留。
+actor ProviderFetchCoordinator {
+    struct ProviderState {
+        var consecutiveFailures: Int = 0
+        var nextAllowedAttempt: Date?
+        var lastSuccess: ProviderReading?
+        var lastSuccessAt: Date?
+        var lastFailure: ProviderReading?
+    }
 
-    func fetch(providers: [Provider] = Provider.allCases) async -> [ProviderReading] {
+    private struct InFlightEntry {
+        let id: UUID
+        let task: Task<ProviderReading, Never>
+        var waiters: Int
+    }
+
+    private let baseBackoff: TimeInterval
+    private let maxBackoff: TimeInterval
+    private let now: @Sendable () -> Date
+    private var inFlight: [Provider: InFlightEntry] = [:]
+    private var states: [Provider: ProviderState] = [:]
+
+    init(
+        baseBackoff: TimeInterval = 360,
+        maxBackoff: TimeInterval = 1_800,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.baseBackoff = baseBackoff
+        self.maxBackoff = maxBackoff
+        self.now = now
+    }
+
+    func fetch(
+        provider: Provider,
+        manual: Bool,
+        operation: @escaping @Sendable () async -> ProviderReading
+    ) async -> ProviderReading {
+        if var existing = inFlight[provider] {
+            existing.waiters += 1
+            inFlight[provider] = existing
+            return await awaitEntry(existing, provider: provider)
+        }
+
+        let currentTime = now()
+        if !manual, let state = states[provider], let nextAttempt = state.nextAllowedAttempt, currentTime < nextAttempt {
+            return retainedReading(for: provider, state: state)
+        }
+
+        let entryID = UUID()
+        let task = Task<ProviderReading, Never> {
+            await operation()
+        }
+        let entry = InFlightEntry(id: entryID, task: task, waiters: 1)
+        inFlight[provider] = entry
+
+        let rawReading = await awaitEntry(entry, provider: provider)
+        return finish(provider: provider, entryID: entryID, rawReading: rawReading)
+    }
+
+    func cancelAll() {
+        for entry in inFlight.values {
+            entry.task.cancel()
+        }
+        inFlight.removeAll()
+    }
+
+    func stateSnapshot(for provider: Provider) -> ProviderState {
+        states[provider] ?? ProviderState()
+    }
+
+    private func awaitEntry(_ entry: InFlightEntry, provider: Provider) async -> ProviderReading {
+        await withTaskCancellationHandler {
+            await entry.task.value
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(provider: provider, entryID: entry.id)
+            }
+        }
+    }
+
+    private func cancelWaiter(provider: Provider, entryID: UUID) {
+        guard var entry = inFlight[provider], entry.id == entryID else { return }
+        entry.waiters -= 1
+        if entry.waiters <= 0 {
+            inFlight.removeValue(forKey: provider)
+            entry.task.cancel()
+        } else {
+            inFlight[provider] = entry
+        }
+    }
+
+    private func finish(provider: Provider, entryID: UUID, rawReading: ProviderReading) -> ProviderReading {
+        if let current = inFlight[provider], current.id == entryID {
+            inFlight.removeValue(forKey: provider)
+        }
+
+        var state = states[provider] ?? ProviderState()
+        let timestamp = now()
+
+        if rawReading.error == nil {
+            state.consecutiveFailures = 0
+            state.nextAllowedAttempt = nil
+            state.lastFailure = nil
+            if !rawReading.meters.isEmpty {
+                state.lastSuccess = rawReading
+                state.lastSuccessAt = timestamp
+            }
+            states[provider] = state
+            return rawReading
+        }
+
+        let errorText = rawReading.error ?? "读取失败"
+        state.consecutiveFailures += 1
+        let delay = min(maxBackoff, baseBackoff * pow(2.0, Double(state.consecutiveFailures - 1)))
+        state.nextAllowedAttempt = timestamp.addingTimeInterval(delay)
+        state.lastFailure = rawReading
+        states[provider] = state
+
+        if let previous = state.lastSuccess, let updatedAt = state.lastSuccessAt {
+            return ProviderReading.stale(from: previous, updatedAt: updatedAt, error: errorText)
+        }
+        return rawReading
+    }
+
+    private func retainedReading(for provider: Provider, state: ProviderState) -> ProviderReading {
+        let errorText = state.lastFailure?.error ?? "上次读取失败，等待重试"
+        if let previous = state.lastSuccess, let updatedAt = state.lastSuccessAt {
+            return ProviderReading.stale(from: previous, updatedAt: updatedAt, error: errorText)
+        }
+        return state.lastFailure ?? .failed(provider.displayName, errorText)
+    }
+}
+
+final class UsageService: @unchecked Sendable {
+    let session: URLSession
+    let coordinator: ProviderFetchCoordinator
+    private let antigravityTimeout: TimeInterval
+
+    init(
+        session: URLSession? = nil,
+        coordinator: ProviderFetchCoordinator = ProviderFetchCoordinator(),
+        antigravityTimeout: TimeInterval = 25
+    ) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 20
+            config.httpShouldSetCookies = false
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            self.session = URLSession(configuration: config)
+        }
+        self.coordinator = coordinator
+        self.antigravityTimeout = antigravityTimeout
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
+    func cancelAll() async {
+        await coordinator.cancelAll()
+    }
+
+    func fetch(providers: [Provider] = Provider.allCases, manual: Bool = false) async -> [ProviderReading] {
         guard !providers.isEmpty else { return [] }
         let needsCursorSecrets = providers.contains(.cursor) || providers.contains(.grokBot)
         let cursorSecrets = needsCursorSecrets ? loadCursorSecrets() : nil
         return await withTaskGroup(of: (Int, ProviderReading).self) { group in
             for (index, provider) in providers.enumerated() {
                 group.addTask {
-                    let reading: ProviderReading
-                    switch provider {
-                    case .cursor:
-                        reading = await fetchCursor(cursorSecrets!)
-                    case .grokBot:
-                        reading = await fetchGrok(cursorSecrets!)
-                    case .codex:
-                        reading = await fetchCodex()
-                    case .kimi:
-                        reading = await fetchKimi()
-                    case .qoder:
-                        reading = await fetchQoder()
-                    case .antigravity:
-                        reading = await fetchAntigravity()
+                    let reading = await self.coordinator.fetch(provider: provider, manual: manual) {
+                        switch provider {
+                        case .cursor:
+                            return await self.fetchCursor(cursorSecrets!)
+                        case .grokBot:
+                            return await self.fetchGrok(cursorSecrets!)
+                        case .codex:
+                            return await self.fetchCodex()
+                        case .kimi:
+                            return await self.fetchKimi()
+                        case .qoder:
+                            return await self.fetchQoder()
+                        case .antigravity:
+                            return await self.fetchAntigravity()
+                        }
                     }
                     return (index, reading)
                 }
@@ -646,7 +802,43 @@ struct UsageService {
         guard let binary = findAntigravityCLI() else {
             return .failed("Antigravity", "没有找到 agy 命令，请先安装 Antigravity CLI")
         }
-        let result = await runProcess(executable: binary, arguments: ["usage", "--json"], timeout: 30)
+        let context: AntigravityIsolationContext
+        do {
+            context = try AntigravityRuntime.prepareContext()
+        } catch {
+            return .failed("Antigravity", "无法准备 Antigravity 隔离环境")
+        }
+        defer { context.cleanup() }
+
+        let proxySettings = (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) ?? [:]
+        let env = ProcessEnvironment.isolatedAntigravity(
+            base: ProcessInfo.processInfo.environment,
+            systemProxySettings: proxySettings,
+            isolatedHome: context.homeURL.path)
+
+        var result = await ManagedProcessRunner.run(
+            executable: binary,
+            arguments: AntigravityRuntime.primaryArguments,
+            environment: env,
+            workingDirectory: context.workingDirectoryURL,
+            timeout: antigravityTimeout)
+
+        if !result.timedOut, !result.cancelled,
+           AntigravityRuntime.shouldFallbackToBasicArguments(
+               exitCode: result.exitCode,
+               stdout: result.stdout,
+               stderr: result.stderr) {
+            result = await ManagedProcessRunner.run(
+                executable: binary,
+                arguments: AntigravityRuntime.fallbackArguments,
+                environment: env,
+                workingDirectory: context.workingDirectoryURL,
+                timeout: antigravityTimeout)
+        }
+
+        if result.cancelled {
+            return .failed("Antigravity", "查询已取消")
+        }
         if result.timedOut {
             return .failed("Antigravity", "读取用量超时")
         }
@@ -707,84 +899,6 @@ struct UsageService {
             }
         }
         return nil
-    }
-
-    private struct ProcessResult {
-        var exitCode: Int32
-        var stdout: String
-        var stderr: String
-        var timedOut: Bool
-    }
-
-    private func runProcess(executable: String, arguments: [String], timeout: TimeInterval) async -> ProcessResult {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = arguments
-                let homeURL = FileManager.default.homeDirectoryForCurrentUser
-                process.currentDirectoryURL = homeURL
-                process.standardInput = FileHandle.nullDevice
-                let proxySettings = (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) ?? [:]
-                process.environment = ProcessEnvironment.sanitized(
-                    base: ProcessInfo.processInfo.environment,
-                    systemProxySettings: proxySettings,
-                    home: homeURL.path)
-
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-
-                let lock = NSLock()
-                var timedOut = false
-
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(returning: ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription, timedOut: false))
-                    return
-                }
-
-                let timer = DispatchWorkItem {
-                    lock.lock()
-                    timedOut = true
-                    lock.unlock()
-                    if process.isRunning {
-                        process.terminate()
-                    }
-                }
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
-
-                var outData = Data()
-                var errData = Data()
-                let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-                group.enter()
-                DispatchQueue.global(qos: .utility).async {
-                    errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
-                }
-
-                process.waitUntilExit()
-                timer.cancel()
-                group.wait()
-
-                lock.lock()
-                let didTimeout = timedOut
-                lock.unlock()
-
-                continuation.resume(returning: ProcessResult(
-                    exitCode: process.terminationStatus,
-                    stdout: String(data: outData, encoding: .utf8) ?? "",
-                    stderr: String(data: errData, encoding: .utf8) ?? "",
-                    timedOut: didTimeout))
-            }
-        }
     }
 
     // MARK: HTTP
